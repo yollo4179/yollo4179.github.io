@@ -38,7 +38,7 @@ nav_context: projects
 
 ```mermaid
 flowchart TB
-    Wire["HostAuthorityHandler.cpp<br/>make_shared(GameLoopNetworkEvents)"] -->|① 어댑터 생성·전달| Start["Room::StartGameLoop(events)"]
+    Wire["HostAuthorityHandler::HandleSimulationReady()<br/>make_shared(GameLoopNetworkEvents)"] -->|① 어댑터 생성·전달| Start["Room::StartGameLoop(events)"]
     Start -->|② m_gameLoopService.SetEventSink| Slot["GameLoopService::_eventSink<br/>IGameLoopEventSink"]
 
     subgraph DOMAIN[도메인 기능 · 이벤트만 발행]
@@ -108,6 +108,12 @@ flowchart TB
 
 ```cpp
 // Server/Server/Handler/HostAuthority/HostAuthorityHandler.cpp
+// HostAuthorityHandler::HandleSimulationReady()
+// ready barrier를 통과한 뒤 이 함수가 GameLoopNetworkEvents를 생성한다.
+if (room->AcceptHostSimulationReady(request) == false ||
+    simulationStarted == false)
+    return;
+
 room->StartGameLoop(std::make_shared<GameLoopNetworkEvents>(
     room, sessionRef->GetSessionManager()));
 
@@ -136,6 +142,98 @@ void GameLoopService::Publish(const GameLoopEvent& event)
 </details>
 
 주목할 연결점은 `sink->Publish(event)`다. `GameLoopService`의 변수 타입은 `IGameLoopEventSink`이므로 네트워크 어댑터의 이름이나 브로드캐스터의 함수명을 직접 참조하지 않는다. 실행 시점에는 앞에서 주입한 `GameLoopNetworkEvents`의 `Publish`가 호출된다.
+
+### 어댑터가 생성하는 것과 전달 대상
+
+여기서 `GameLoopNetworkEvents`를 실제로 생성하는 함수는 `HostAuthorityHandler::HandleSimulationReady()`다. 모든 참가자의 ready barrier가 통과되어 `AcceptHostSimulationReady(request)`가 성공하고 `simulationStarted`가 true가 된 뒤, `room->PushJob(...)` 내부에서 `std::make_shared<GameLoopNetworkEvents>(...)`가 실행된다. 생성된 어댑터를 받는 대상은 `Room`이고, `Room`은 다시 자신의 `GameLoopService`에 인터페이스 타입으로 주입한다.
+
+어댑터가 생성될 때 기억하는 대상도 두 가지다. `_room`은 이벤트가 발생한 방을 찾기 위한 `weak_ptr<Room>`이고, `_sessions`는 실제 클라이언트 세션을 찾기 위한 서버 전체 `SessionManager` 참조다. 따라서 어댑터가 이벤트를 받으면 `Room`에서 대상 플레이어 목록을 얻고, `SessionManager`에서 각 플레이어의 연결 세션을 찾아 브로드캐스터에 전달한다.
+
+<details class="sql-evidence">
+<summary>어댑터 생성자 → 주입 대상 → 실제 전송 대상</summary>
+<div class="sql-evidence__content" markdown="1">
+
+```cpp
+// 1) 생성 주체: HostAuthorityHandler::HandleSimulationReady()
+//    ready barrier 통과 후 Room job에서 아래 생성이 실행된다.
+//    생성되는 것은 GameLoopNetworkEvents 객체다.
+std::shared_ptr<GameLoopNetworkEvents> adapter =
+    std::make_shared<GameLoopNetworkEvents>(
+        room,                              // 이벤트가 속한 Room
+        sessionRef->GetSessionManager());  // 클라이언트 세션 조회소
+
+// 2) 전달 대상: Room
+//    Room은 어댑터를 GameLoopService의 Port에 주입한다.
+room->StartGameLoop(std::move(adapter));
+
+// Room.cpp
+void Room::StartGameLoop(std::shared_ptr<IGameLoopEventSink> events)
+{
+    // 실제 구현 객체는 GameLoopNetworkEvents지만,
+    // 서비스가 보관하는 타입은 인터페이스다.
+    m_gameLoopService.SetEventSink(std::move(events));
+    m_gameLoopService.Start();
+}
+
+// 3) 이벤트가 발생하면 GameLoopService가 Port를 호출한다.
+void GameLoopService::Publish(const GameLoopEvent& event)
+{
+    std::shared_ptr<IGameLoopEventSink> sink = _eventSink;
+    if (sink)
+        sink->Publish(event);
+    // 실행 시점의 실제 대상: GameLoopNetworkEvents::Publish()
+}
+
+// 4) 어댑터는 이벤트를 패킷 생성·전송 함수에 연결한다.
+void GameLoopNetworkEvents::Publish(const GameLoopEvent& event)
+{
+    const auto room = _room.lock();
+    if (!room) return;
+
+    std::visit(Overloaded{
+        [&](const GameLoopStarted& e) {
+            // 대상: room.GetPlayerIds()의 연결된 모든 플레이어 세션
+            GameLoopBroadcaster::BroadcastGameLoopStart(
+                _sessions, *room, e.State);
+        },
+        [&](const EvaluationRoundFinalized& e) {
+            // 대상: 같은 방의 모든 플레이어 세션
+            EvaluationBroadcaster::BroadcastEvaluationResult(
+                _sessions, *room, e.Result);
+        },
+        [&](const MatchCompleted& e) {
+            // 대상: 방 전체가 아니라 현재 host 세션 하나
+            const auto host = _sessions.FindByPlayerId(
+                room->GetHostPlayerId());
+            if (host && host->IsConnected())
+                HostAuthorityRoomLifecycle::HandleMatchCompleted(
+                    *host, room, e.EndedInfo);
+        }
+    }, event);
+}
+
+// 5) Broadcaster가 실제 세션을 찾아 패킷을 보낸다.
+void GameLoopBroadcaster::BroadcastFixed(
+    SessionManager& sessions,
+    const Room& room,
+    PacketIdentifier identifier,
+    const void* data,
+    std::size_t size)
+{
+    for (const PlayerId playerId : room.GetPlayerIds())
+    {
+        const auto target = sessions.FindByPlayerId(playerId);
+        if (target == nullptr || !target->IsConnected()) continue;
+
+        PacketUtils::SendBytes(*target, bytes);
+    }
+}
+```
+
+</div>
+</details>
+
+정리하면 `HostAuthorityHandler → Room → GameLoopService`는 **어댑터를 생성하고 보관하는 흐름**이고, `GameLoopNetworkEvents::Publish → Broadcaster → ClientSession`은 **생성된 어댑터가 이벤트를 실제 수신자에게 전달하는 흐름**이다. 어댑터는 직접 클라이언트를 만들지 않으며, 이미 연결된 `ClientSession`을 찾아 전송 함수에 넘긴다.
 
 <details class="sql-evidence">
 <summary>어댑터 내부의 이벤트 → 핸들러 연결</summary>
@@ -187,7 +285,16 @@ void GameLoopNetworkEvents::Publish(const GameLoopEvent& event)
 <summary>클라이언트 입력 → 호스트 처리 → 전체 클라이언트 반영</summary>
 <div class="sql-evidence__content" markdown="1">
 
-```text
+<p>
+<span class="notice-sky">클라이언트 입력·반영</span>
+→ <span class="notice-pink">HostAuthority 어댑터</span>
+→ <span class="notice-yellow">호스트 권위 시뮬레이션</span>
+→ <span class="notice-lavender">C++ relay 검증·중계</span>
+</p>
+
+`csharp` 문법 색상을 적용한 흐름 발췌본이다. 서버 C++ 구간도 호출 순서를 따라 읽을 수 있도록 같은 코드 블록 안에 배치했다.
+
+```csharp
 // 아래 코드는 실제 파일의 핵심 호출을 파이프라인 순서로 재배열한 발췌본이다.
 // 패킷 역직렬화·진단 로그·예외 처리 등 흐름과 직접 관계없는 세부 구현은 생략했다.
 
