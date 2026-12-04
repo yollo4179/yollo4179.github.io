@@ -223,6 +223,45 @@ _visualRoot.position = Vector3.Lerp(A, B, alpha);
 _visualRoot.position = _authoritativeVisualPosition;
 ```
 
+### 실제 구현: 화면 보간은 렌더 구간에서만 적용한다
+
+권위 위치를 물리 상태로 계속 유지하고, 렌더 직전에만 `VisualRoot`에 보간 위치를 적용한 뒤 다시 복원한다. 그래서 충돌·스냅샷·다음 물리 Tick은 화면용 임시 위치를 읽지 않는다.
+
+<details class="sql-evidence">
+<summary>참조 코드 펼쳐 보기</summary>
+<div class="sql-evidence__content" markdown="1">
+
+```csharp
+/// <summary>테스트와 렌더 callback이 공유하는 표시 전용 적용 경계입니다.</summary>
+public void ApplyVisualPositionForRender(float alpha)
+{
+    if (!_configured || _visualRoot == null) return;
+
+    if (_activeRenderCount == 0)
+    {
+        _authoritativeVisualPosition = _visualRoot.position;
+        _renderAlpha = Mathf.Clamp01(alpha);
+        if (_interpolationEnabled)
+            _visualRoot.position = _history.Sample(_renderAlpha);
+    }
+
+    _activeRenderCount++;
+}
+
+/// <summary>렌더 직전에만 적용한 위치를 권위 위치로 되돌립니다.</summary>
+public void RestoreAuthoritativeVisualPosition()
+{
+    if (_activeRenderCount <= 0) return;
+
+    _activeRenderCount--;
+    if (_activeRenderCount == 0 && _visualRoot != null)
+        _visualRoot.position = _authoritativeVisualPosition;
+}
+```
+
+</div>
+</details>
+
 **alpha는 렌더 프레임 수가 아니라 시간으로 계산한다.** 60Hz의 물리 갱신 간격 약 16.67ms를 기준으로 하면 다음과 같다.
 
 | 마지막 물리 갱신 후 경과 시간 | alpha |

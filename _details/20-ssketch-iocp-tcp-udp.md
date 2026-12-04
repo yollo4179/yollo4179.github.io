@@ -83,6 +83,46 @@ TCP 수신 시 WSARecv가 RecvBuffer의 현재 쓰기 위치를 직접 가리키
 
 completion key에는 처리할 객체를 연결해 두고, 이벤트가 그 객체를 붙잡고 있는 동안은 <span class="ssketch-key ssketch-key--solution">Session이나 버퍼가 완료되기 전에 먼저 사라지지 않도록 살려 둔다.</span> 함수 호출이 끝나서 반환됐다는 것과, 실제 데이터 송수신이 끝났다는 것은 서로 다른 시점이라는 점이 중요했다.
 
+### 실제 구현: 완료 이벤트의 소유자를 찾고 Dispatch한다
+
+IOCP에서 꺼낸 `OVERLAPPED`를 이벤트로 복원한 뒤, 이벤트가 보유한 객체를 우선 사용하고 없으면 completion key를 fallback으로 사용한다. 그 다음 완료 바이트 수와 오류 코드를 해당 객체의 `Dispatch`로 넘긴다.
+
+<details class="sql-evidence">
+<summary>참조 코드 펼쳐 보기</summary>
+<div class="sql-evidence__content" markdown="1">
+
+```cpp
+IocpEvent* iocpEvent =
+    static_cast<IocpEvent*>(overlapped);
+
+if (iocpEvent == nullptr)
+    return false;
+
+std::shared_ptr<IocpObject> owner =
+    iocpEvent->ReleaseOwner();
+
+IocpObject* iocpObject = nullptr;
+
+if (owner != nullptr)
+    iocpObject = owner.get();
+else
+    iocpObject = reinterpret_cast<IocpObject*>(completionKey);
+
+if (iocpObject == nullptr)
+    return false;
+
+iocpObject->Dispatch(
+    iocpEvent,
+    static_cast<uint32>(numOfBytes),
+    errorCode
+);
+
+return true;
+```
+
+</div>
+</details>
+
 ## TCP: 받은 바이트에서 완전한 패킷을 꺼낸다
 
 TCP는 순서 있는 바이트 스트림을 제공한다. 한 번의 WSARecv 완료가 한 게임 패킷과 일치하지 않는다. 헤더 일부만 올 수도 있고, 여러 패킷이 합쳐져 도착할 수도 있어 RecvBuffer에 받은 바이트를 누적했다.

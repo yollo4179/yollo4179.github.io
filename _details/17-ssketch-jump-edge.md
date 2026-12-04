@@ -105,6 +105,27 @@ flowchart TD
 
 최초 송신과 정기 재전송은 역할을 나눴다. 첫 전송은 command 생성 후 대기 시간을 줄이고, 최근 미확정 입력 최대 8개를 포함하는 재전송은 개별 datagram이 사라질 때 다시 전달될 기회를 만든다. 호스트는 동일한 Tick을 중복 적용하지 않도록 구분하고, Guest는 LastResolvedInputTick에 따라 완료된 이력을 정리한다.
 
+### 실제 구현: edge는 유효한 새 Tick에 붙은 뒤 비운다
+
+현재 입력을 command로 기록한 다음 pending edge를 그 Tick에 연결한다. 중간 Tick을 채우는 backfill에는 edge를 넣지 않기 때문에, 렌더 지연이 길어져도 Jump나 Fire가 여러 Tick에서 반복되지 않는다.
+
+<details class="sql-evidence">
+<summary>참조 코드 펼쳐 보기</summary>
+<div class="sql-evidence__content" markdown="1">
+
+```csharp
+AddCommand(BuildCommand(tick, sample, includePressedEdges: true), tickAssignment);
+recordedCount++;
+
+// edge는 현재 프레임의 목표 tick에 실제로 기록된 뒤에만 비웁니다.
+AttachPendingEdges(tick);
+ClearPendingEdges();
+TrimHistory();
+```
+
+</div>
+</details>
+
 <span class="ssketch-key ssketch-key--cause">이 재전송 방식에는 한 가지 짚어야 할 점이 있다 — RejectedStale이 하나 나왔다고 해서 그 점프가 실제로 실패했다는 뜻은 아니다.</span> 첫 전송으로 점프가 이미 성공했더라도, Guest가 아직 LastResolvedInputTick을 못 받은 사이에는 같은 명령이 미확정 history에 남아 재전송된다. 호스트는 그 Tick을 이미 확정했으므로 이 재전송분을 RejectedStale로 거절한다. 즉 "이미 성공한 점프의 뒤늦은 사본이 거절된 경우"와 "진짜로 제때 못 들어가서 실패한 경우"가 같은 RejectedStale 안에 섞여 있을 수 있다. 실제로 수동 플레이 중에는 점프가 눈에 띄게 되돌아가는 느낌을 받지 못했는데, 이 구분과도 맞아떨어진다.
 
 <div class="ssketch-video-shell">

@@ -83,6 +83,42 @@ flowchart TB
     Queue --> State[Room과 기능별 서비스의 상태 변경]
 ```
 
+### 실제 구현: 작업 큐가 실행 중인 작업자를 하나만 둔다
+
+`JobQueue`는 일반 작업과 내부 수명주기 작업의 진입점을 분리하고, 큐와 실행 상태를 하나의 mutex로 보호한다. 실제 작업 실행은 `Execute`에서 담당하므로 큐를 넣는 쪽과 Room 상태를 바꾸는 쪽의 경계를 나눌 수 있다.
+
+<details class="sql-evidence">
+<summary>참조 코드 펼쳐 보기</summary>
+<div class="sql-evidence__content" markdown="1">
+
+```cpp
+class JobQueue final
+{
+public:
+    using Job = std::function<void()>;
+    inline static constexpr std::size_t MaximumPendingJobs = 1'024;
+
+    bool Push(Job job);
+    // Internal lifecycle/timer work only. Preserves FIFO when ordinary input is full.
+    bool PushControl(Job job);
+    void Shutdown();
+    std::size_t GetPendingCount() const;
+
+private:
+    bool Enqueue(Job job, bool control);
+    void Execute();
+
+private:
+    mutable std::mutex _mutex;
+    std::queue<Job> _jobs;
+    bool _executing = false;
+    bool _shuttingDown = false;
+};
+```
+
+</div>
+</details>
+
 작업 큐에 전용 스레드를 만들지는 않았다. 작업을 넣은 호출자는 실행자가 없으면 큐 처리를 시작한다. 이미 실행자가 있으면 새 작업은 큐에서 차례를 기다린다. 따라서 Room 작업의 실행 스레드는 작업을 전달한 worker나 타이머 호출 경로에 따라 달라질 수 있다.
 
 큐는 작업을 넣고 꺼낼 때 lock으로 큐와 실행 상태를 보호한다. 실행자는 <span class="notice-pink">작업을 꺼낸 뒤 lock을 놓고 </span>해당 <span class="notice-pink">작업을 수행</span>한다. 큐의 실행 상태를 유지하므로 다른 호출자가 같은 방의 큐를 <span class="notice-pink">동시에 실행하지 않는다.</span>

@@ -118,6 +118,66 @@ flowchart TD
     PH --> S[상태 확정 · Snapshot]
 ```
 
+### 실제 구현: 입력이 없을 때만 fallback으로 분기한다
+
+`ResolveTick`은 먼저 해당 Tick의 입력을 찾고, 없을 때만 짧은 held fallback을 사용한다. 그 범위를 넘으면 중립 입력으로 확정하며, 마지막에는 확정 경계를 갱신하고 이미 처리한 입력을 정리한다.
+
+<details class="sql-evidence">
+<summary>참조 코드 펼쳐 보기</summary>
+<div class="sql-evidence__content" markdown="1">
+
+```csharp
+public HostResolvedInput ResolveTick(uint inputTick)
+{
+    if (_hasResolved && inputTick != unchecked(_lastResolvedTick + 1u))
+    {
+        throw new InvalidOperationException(
+            $"입력 tick은 연속으로 확정해야 합니다. expected={unchecked(_lastResolvedTick + 1u)}, actual={inputTick}");
+    }
+
+    HostResolvedInput resolved;
+    if (_pending.TryGetValue(inputTick, out HostInputCommand received))
+    {
+        _pending.Remove(inputTick);
+        _lastReceived = received;
+        _hasLastReceived = true;
+        _consecutiveMissingTicks = 0;
+        Diagnostics.ReceivedResolved++;
+        resolved = new HostResolvedInput(received, HostInputResolutionSource.Received);
+    }
+    else
+    {
+        _consecutiveMissingTicks++;
+        if (_hasLastReceived && _consecutiveMissingTicks <= _heldFallbackTicks)
+        {
+            Diagnostics.HeldFallbacks++;
+            resolved = new HostResolvedInput(
+                _lastReceived.AsHeldFallback(inputTick),
+                HostInputResolutionSource.HeldFallback);
+        }
+        else
+        {
+            Diagnostics.NeutralFallbacks++;
+            HostInputCommand neutral = _hasLastReceived
+                ? _lastReceived.AsNeutralFallback(inputTick)
+                : HostInputCommand.Neutral(inputTick);
+            resolved = new HostResolvedInput(
+                neutral,
+                HostInputResolutionSource.NeutralFallback);
+        }
+    }
+
+    _lastResolvedTick = inputTick;
+    _hasResolved = true;
+    _lastResolvedTimestamp = System.Diagnostics.Stopwatch.GetTimestamp();
+    RemoveTicksAtOrBefore(inputTick);
+    return resolved;
+}
+```
+
+</div>
+</details>
+
 큐 처리는 무제한 drain으로 만들지 않았다. 한 Tick을 준비하다가 네트워크 작업에 시간을 계속 사용하면 물리 일정 자체가 밀릴 수 있기 때문이다. 처리 예산과 남은 입력을 관측해, 큐를 비우는 작업이 시뮬레이션 전체를 독점하지 않는지 확인했다. 후속 별도 실행에서는 20,242개 batch와 73,232개 command를 처리하는 동안 budget exhausted와 처리 후 최대 잔여 큐가 모두 0으로 기록됐다.
 
 이 실행에서는 설정한 처리 예산 안에서 큐를 비울 수 있었다. 이전 Profiler 기록과는 입력 수와 실행 시점이 달라 처리 시간 비교를 별도로 남겼다.

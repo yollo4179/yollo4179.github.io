@@ -151,6 +151,45 @@ flowchart TD
     Authority -- 예 --> Apply[현재 권위 세대에 적용]
 ```
 
+### 실제 구현: Snapshot은 현재 WorldContext일 때만 적용한다
+
+패킷을 받은 뒤 바로 캐릭터 상태를 덮어쓰지 않고, 먼저 세션이 해당 `WorldContext`를 수락하는지 확인한다. 이전 매치나 이전 권위 세대의 Snapshot이면 상태 적용 전에 버린다.
+
+<details class="sql-evidence">
+<summary>참조 코드 펼쳐 보기</summary>
+<div class="sql-evidence__content" markdown="1">
+
+```csharp
+private void OnSnapshot(WorldSnapshotNotification notification)
+{
+    if (_disposed) return;
+
+    // 이전 매치의 늦은 datagram일 수 있습니다. 상태를 바꾸기 전에 세대를 봅니다.
+    if (!_session.Accepts(notification.World))
+    {
+        Diagnostics.SnapshotsDroppedWrongEpoch++;
+        return;
+    }
+
+    float now = _clock();
+    Diagnostics.LastSnapshotReceivedAt = now;
+    Diagnostics.SnapshotPartsApplied++;
+
+    // watermark는 뒤로 가지 않습니다. 부분 스냅샷이 순서를 바꿔 도착할 수 있습니다.
+    if (SequenceComparison.IsNewer(notification.EventWatermark, EventWatermark))
+        EventWatermark = notification.EventWatermark;
+
+    for (int i = 0; i < notification.Characters.Count; i++)
+        ApplyCharacter(notification.Characters[i], notification.HostTick, now);
+
+    for (int i = 0; i < notification.Bodies.Count; i++)
+    ApplyBody(notification.Bodies[i], notification.HostTick);
+}
+```
+
+</div>
+</details>
+
 방 내부 상태를 변경하는 작업은 <span class="notice-pink">Room Job Queue</span>로 직렬화했다. 동시에 여러 I/O 완료가 들어와도 한 Room의 변경은 순서대로 실행된다. IOCP·Room 작업 큐의 세부 구조는 [<span class="notice-sky">TCP·UDP 통신 글</span>]({{ '/projects/ssketch/technical/iocp-tcp-udp/' | relative_url }})에서 다뤘다.
 
 ## 선택의 비용은 실제 플레이에서 드러났다

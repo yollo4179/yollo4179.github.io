@@ -88,6 +88,46 @@ networkTicks = ceil(RoundTripSeconds × 0.5 × SimulationHz)
 NextInputTick = EstimatedHostTick + networkTicks + inputLeadTicks
 ```
 
+### 실제 구현: 추정 HostTick에 지연과 lead를 더한다
+
+Guest는 호스트 시간의 기준점에서 경과한 시간을 60Hz Tick으로 환산하고, 새 입력을 예약할 때는 RTT의 절반과 고정 lead를 더한다. 코드에서도 이 두 계산이 분리되어 있어 시간 추정과 전송 여유를 각각 조정할 수 있다.
+
+<details class="sql-evidence">
+<summary>참조 코드 펼쳐 보기</summary>
+<div class="sql-evidence__content" markdown="1">
+
+```csharp
+public uint EstimatedHostTick
+{
+    get
+    {
+        if (!_hasAnchor) return StartHostTick;
+
+        float elapsed = _clock() - _anchorLocalTime;
+        if (elapsed < 0f) elapsed = 0f;
+
+        // 음수 방향으로는 절대 되돌리지 않습니다.
+        long advanced = (long)(elapsed * SimulationHz);
+        return unchecked((uint)(_anchorHostTick + (ulong)advanced));
+    }
+}
+
+public uint NextInputTick
+{
+    get
+    {
+        int latencyTicks = RoundTripSeconds > 0f
+            ? Mathf.CeilToInt(RoundTripSeconds * 0.5f * SimulationHz)
+            : 0;
+
+        return unchecked(EstimatedHostTick + (uint)(latencyTicks + _inputLeadTicks));
+    }
+}
+```
+
+</div>
+</details>
+
 RTT/2는 양방향 지연이 비슷하다는 가정 아래의 추정이다. 송신·수신 경로가 비대칭이거나 프레임 대기가 포함되면 실제 편도 지연과 차이가 난다. 이 값을 편도 지연을 직접 측정한 결과처럼 설명하지 않았다.
 
 ### LeadTicks Offset
