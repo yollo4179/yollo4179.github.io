@@ -21,7 +21,7 @@ nav_context: projects
 
 ## 게임 규칙과 전송 책임을 나눈다/ 어댑터 패턴
 
-게임 진행 서비스는 라운드와 페이즈를 계산하고, 그 결과를 도메인 이벤트로 만든다. <span class="notice-pink">서비스는 인터페이스 타입으로 어댑터 객체를 가진다.</span>서비스가 이벤트를 생성해 Publish하면, 어댑터의 <span class="notice-pink">std::visit가 이벤트 타입에 맞는 람다를 호출</span>하고 <span class="notice-pink">브로드캐스터에 연결(호출)</span>한다.
+게임 진행 서비스는 라운드와 페이즈를 계산하고, 그 결과를 도메인 이벤트로 만든다. <span class="notice-pink">서비스는 인터페이스 타입으로 어댑터 객체를 가진다.</span> 서비스는 `BroadcastGameLoopStart` 같은 구체적인 네트워크 기능을 알지 못하고, `Publish(GameLoopEvent)`만 호출한다. 이후 어댑터의 <span class="notice-pink">std::visit가 이벤트 타입에 맞는 람다를 호출</span>하고 <span class="notice-pink">브로드캐스터에 연결(호출)</span>한다.
 
 <br><br>
 즉, 어댑터 자체가 이벤트 수신자(sink)다. 게임 진행 서비스는 수신 인터페이스 타입으로 어댑터를 보유하고, 이벤트를 발행할 때 그 어댑터를 호출한다. <span class="notice-pink">인터페이스와 구현체</span>를 통해 <span class="notice-pink">게임 로직과 네트워크 전송의 경계</span>를 나눈 Port·Adapter 구조다.
@@ -38,11 +38,144 @@ nav_context: projects
 
 ```mermaid
 flowchart TB
-    Game[게임 진행 서비스] --> Event[도메인 이벤트]
-    Event --> Adapter[수신 인터페이스를 구현한 네트워크 어댑터]
-    Adapter --> Broadcast[브로드캐스터 · 패킷 구성과 대상 선택]
-    Broadcast --> Session[참가자 세션 · 송신 요청]
+    Wire["HostAuthorityHandler.cpp<br/>make_shared(GameLoopNetworkEvents)"] -->|① 어댑터 생성·전달| Start["Room::StartGameLoop(events)"]
+    Start -->|② m_gameLoopService.SetEventSink| Slot["GameLoopService::_eventSink<br/>IGameLoopEventSink"]
+
+    subgraph DOMAIN[도메인 기능 · 이벤트만 발행]
+        Game["GameLoopService<br/>라운드·페이즈·상태 계산"] -->|③ Publish event| Event["GameLoopEvent<br/>std::variant"]
+    end
+
+    subgraph ADAPTER[어댑터 · 이벤트와 핸들러 연결]
+        Port["IGameLoopEventSink<br/>Publish(GameLoopEvent)"]
+        Adapter["GameLoopNetworkEvents::Publish"]
+        Visit["std::visit<br/>활성 이벤트 타입에 맞는 람다 선택"]
+        Port -. 구현 .-> Adapter
+        Adapter -->|⑤ 이벤트 타입으로 분기| Visit
+    end
+
+    subgraph HANDLERS[이벤트별 핸들러 · 구체 기능]
+        H1["GameLoopStarted<br/>→ GameLoopBroadcaster::BroadcastGameLoopStart"]
+        H2["GamePhaseEnded<br/>→ GameLoopBroadcaster::BroadcastGamePhaseEnd"]
+        H3["EvaluationRoundFinalized<br/>→ EvaluationBroadcaster::BroadcastEvaluationResult"]
+        H4["MatchCompleted<br/>→ HostAuthorityRoomLifecycle::HandleMatchCompleted"]
+    end
+
+    subgraph TRANSPORT[전송 기능 · 패킷과 세션]
+        Packet["패킷 구성·대상 세션 선택<br/>PacketUtils::SendBytes"]
+        Session["참가자 세션<br/>송신 요청"]
+    end
+
+    Slot -. 보관된 실제 구현체 .-> Port
+    Event -->|④ sink Publish event| Port
+    Visit -->|⑥ GameLoopStarted| H1
+    Visit -->|⑥ GamePhaseEnded| H2
+    Visit -->|⑥ EvaluationRoundFinalized| H3
+    Visit -->|⑥ MatchCompleted| H4
+    H1 -->|⑦ 전송 호출| Packet
+    H2 -->|⑦ 전송 호출| Packet
+    H3 -->|⑦ 전송 호출| Packet
+    H4 -->|⑦ 생명주기 처리| Session
+    Packet -->|⑧ 비동기 송신 요청| Session
+
+    classDef domain fill:#e6f4ff,stroke:#175cd3,color:#172033,stroke-width:1.5px
+    classDef port fill:#f0eaff,stroke:#6d4cc1,color:#172033,stroke-width:1.5px
+    classDef adapter fill:#ffe5ef,stroke:#c24c78,color:#172033,stroke-width:2px
+    classDef handler fill:#fff4cc,stroke:#934f00,color:#172033,stroke-width:1.5px
+    classDef transport fill:#e6f4ff,stroke:#175cd3,color:#172033,stroke-width:1.5px
+    class Wire,Start,Slot,Game,Event domain
+    class Port port
+    class Adapter,Visit adapter
+    class H1,H2,H3,H4 handler
+    class Packet,Session transport
+    linkStyle 0,1 stroke:#175cd3,stroke-width:2px
+    linkStyle 2 stroke:#175cd3,stroke-width:2px
+    linkStyle 3 stroke:#6d4cc1,stroke-width:2px
+    linkStyle 4 stroke:#c24c78,stroke-width:2px
+    linkStyle 5 stroke:#175cd3,stroke-width:2px
+    linkStyle 6 stroke:#c24c78,stroke-width:2px
+    linkStyle 7,8,9,10 stroke:#934f00,stroke-width:2px
+    linkStyle 11,12,13,14 stroke:#934f00,stroke-width:2px
+    linkStyle 15 stroke:#175cd3,stroke-width:2px
 ```
+
+### 어댑터로 연결되는 실제 코드 지점
+
+다이어그램의 ①~⑥은 추상적인 파이프라인 단계가 아니라 실제 호출 관계다. 시작 요청에서 `GameLoopNetworkEvents`를 만들고, `Room::StartGameLoop`가 이를 `GameLoopService`의 `IGameLoopEventSink` 슬롯에 주입한다. 게임이 진행되면 서비스는 슬롯에 보관된 객체의 `Publish`만 호출한다.
+
+<details class="sql-evidence">
+<summary>생성 → 주입 → 인터페이스 호출</summary>
+<div class="sql-evidence__content" markdown="1">
+
+```cpp
+// Server/Server/Handler/HostAuthority/HostAuthorityHandler.cpp
+room->StartGameLoop(std::make_shared<GameLoopNetworkEvents>(
+    room, sessionRef->GetSessionManager()));
+
+// Server/Server/Model/Room/Room.cpp
+void Room::StartGameLoop(std::shared_ptr<IGameLoopEventSink> events)
+{
+    m_gameLoopService.SetEventSink(std::move(events));
+    m_gameLoopService.Start();
+}
+
+// Server/Server/Model/Room/Services/GameLoop/GameLoopService.cpp
+void GameLoopService::Publish(const GameLoopEvent& event)
+{
+    std::shared_ptr<IGameLoopEventSink> sink;
+    {
+        std::lock_guard<std::mutex> lock(_mutex);
+        sink = _eventSink;
+    }
+
+    if (sink)
+        sink->Publish(event); // 실제 객체는 GameLoopNetworkEvents
+}
+```
+
+</div>
+</details>
+
+주목할 연결점은 `sink->Publish(event)`다. `GameLoopService`의 변수 타입은 `IGameLoopEventSink`이므로 네트워크 어댑터의 이름이나 브로드캐스터의 함수명을 직접 참조하지 않는다. 실행 시점에는 앞에서 주입한 `GameLoopNetworkEvents`의 `Publish`가 호출된다.
+
+<details class="sql-evidence">
+<summary>어댑터 내부의 이벤트 → 핸들러 연결</summary>
+<div class="sql-evidence__content" markdown="1">
+
+```cpp
+// Server/Server/Application/GameLoop/GameLoopNetworkEvents.cpp
+void GameLoopNetworkEvents::Publish(const GameLoopEvent& event)
+{
+    const auto room = _room.lock();
+    if (!room)
+        return;
+
+    std::visit(Overloaded{
+        [&](const GameLoopStarted& e) {
+            GameLoopBroadcaster::BroadcastGameLoopStart(
+                _sessions, *room, e.State);
+        },
+        [&](const GamePhaseEnded& e) {
+            GameLoopBroadcaster::BroadcastGamePhaseEnd(
+                _sessions, *room, e.State, e.Reason);
+        },
+        [&](const EvaluationRoundFinalized& e) {
+            EvaluationBroadcaster::BroadcastEvaluationResult(
+                _sessions, *room, e.Result);
+        },
+        [&](const MatchCompleted& e) {
+            const auto host = _sessions.FindByPlayerId(room->GetHostPlayerId());
+            if (host && host->IsConnected())
+                HostAuthorityRoomLifecycle::HandleMatchCompleted(
+                    *host, room, e.EndedInfo);
+        }
+    }, event);
+}
+```
+
+</div>
+</details>
+
+여기서 어댑터가 파이프라인의 기능을 직접 구현하는 것은 아니다. 어댑터는 **이벤트 타입을 확인해 알맞은 핸들러를 호출하는 연결부**이고, 실제 패킷 구성·대상 세션 선택·송신은 각 브로드캐스터가 맡는다. 따라서 `GameLoopService`는 게임 규칙만, `GameLoopNetworkEvents`는 이벤트 매핑만, `GameLoopBroadcaster`는 전송만 나눠 관리할 수 있다.
 
 
 
