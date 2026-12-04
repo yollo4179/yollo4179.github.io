@@ -177,6 +177,264 @@ void GameLoopNetworkEvents::Publish(const GameLoopEvent& event)
 
 여기서 어댑터가 파이프라인의 기능을 직접 구현하는 것은 아니다. 어댑터는 **이벤트 타입을 확인해 알맞은 핸들러를 호출하는 연결부**이고, 실제 패킷 구성·대상 세션 선택·송신은 각 브로드캐스터가 맡는다. 따라서 `GameLoopService`는 게임 규칙만, `GameLoopNetworkEvents`는 이벤트 매핑만, `GameLoopBroadcaster`는 전송만 나눠 관리할 수 있다.
 
+## HostAuthority의 전체 입력·스냅샷 파이프라인
+
+앞의 `GameLoopNetworkEvents`는 **서버의 게임 진행 이벤트를 클라이언트로 보내는 단방향 흐름**이다. 반면 HostAuthority 이동은 클라이언트 입력이 호스트 권위 객체에 도착하고, 호스트가 시뮬레이션한 결과를 다시 모든 클라이언트로 보내는 별도의 왕복 흐름이다.
+
+핵심은 게스트 클라이언트가 호스트 객체를 직접 호출하지 않는다는 점이다. 게스트의 `2000` 입력을 C++ relay 서버가 검증한 뒤 현재 호스트에게 `2001`로 전달하고, 호스트의 `HostAuthorityWorldBridge`가 그 네트워크 메시지를 `_runner`에 연결한다. 호스트가 만든 `2002` 스냅샷은 relay 서버가 `2003`으로 모든 클라이언트에 전달한다.
+
+<details class="sql-evidence">
+<summary>클라이언트 입력 → 호스트 처리 → 전체 클라이언트 반영</summary>
+<div class="sql-evidence__content" markdown="1">
+
+```text
+// 아래 코드는 실제 파일의 핵심 호출을 파이프라인 순서로 재배열한 발췌본이다.
+// 패킷 역직렬화·진단 로그·예외 처리 등 흐름과 직접 관계없는 세부 구현은 생략했다.
+
+// =====================================================================
+// 1. 게스트 클라이언트: 입력을 모아 relay 서버로 보낸다.
+// =====================================================================
+
+// Client/.../PlayerInputStream.cs : SendBatch()
+private void SendBatch()
+{
+    if (_history.Count == 0) return;
+
+    // 아직 확정되지 않은 입력 중 최대 8개를 하나의 UDP 요청으로 묶는다.
+    PlayerInputBatchRequest request = new PlayerInputBatchRequest(
+        _session.World,
+        _session.SelfEntityIdentifier,
+        _batch.ToArray());
+
+    // C2S 2000: 클라이언트는 호스트 객체가 아니라 relay 서버로 보낸다.
+    _udp.SendAsync(request);
+}
+
+// Guest Client
+//     PlayerInputStream.SendBatch()
+//       └─ PlayerInputBatchRequest (2000, C2S UDP)
+//          ↓
+// =====================================================================
+// 2. C++ relay 서버: 입력을 검증하고 현재 호스트에게만 전달한다.
+// =====================================================================
+
+// Server/.../UdpService.cpp : ProcessReceive()
+case PacketIdentifier::C2SPlayerInputBatchRequest:
+    HandlePlayerInputBatch(event.Source, bytes, numOfBytes);
+    break;
+
+// UdpService::HandlePlayerInputBatch()
+void UdpService::HandlePlayerInputBatch(...)
+{
+    // 실제 구현은 패킷 크기·command 형식·UDP endpoint와 TCP session의 결합,
+    // actor 소유권·room/world context·sequence를 순서대로 검증한다.
+    if (bytes == nullptr || size < sizeof(C2SPlayerInputBatchPrefix)) return;
+    if (TryGetOrBindSession(source, actorEntityIdentifier, binding, roomId) == false)
+        return;
+    if (room == nullptr || room->ValidateHostAuthorityInput(validationRequest) == false)
+        return;
+    if (TryAcceptSequence(source, binding.TcpSessionIdentifier,
+            prefix.Header.sequence, true) == false)
+        return;
+
+    std::vector<BYTE> notification(bytes, bytes + size);
+
+    // 같은 payload의 packet id를 2001로 바꾸고 현재 호스트 큐에 넣는다.
+    SetUdpHeader(header,
+        PacketIdentifier::S2CPlayerInputBatchNotification,
+        notification.size(), sequence);
+    SendOrQueueForHost(binding.RoomIdentifier, std::move(notification));
+}
+
+// Relay Server
+//     2000 검증
+//       └─ 현재 호스트에게 PlayerInputBatchNotification (2001)
+//          ↓
+// =====================================================================
+// 3. 호스트 클라이언트: 네트워크 이벤트를 권위 입력 객체로 연결한다.
+// =====================================================================
+
+// Client/.../HostAuthorityWorldBridge.cs : 생성/초기화 시점
+// 2000을 직접 받지 않고, relay가 actorEntityId를 확인한 2001만 구독한다.
+_inputSubscription =
+    _udp.Messages.Subscribe<PlayerInputBatchNotification>(OnInputBatch);
+
+// 다음 시뮬레이션 tick 직전에 전용 입력 큐를 비우면
+// 위 구독자 OnInputBatch가 호출된다.
+private void PumpGuestInputsBeforeTick()
+{
+    _udp.PumpPlayerInputBatches(MaximumGuestInputBatchesPerTick);
+}
+
+// 네트워크 DTO를 호스트용 입력 명령으로 바꾸고 권위 runner에 전달한다.
+private void OnInputBatch(PlayerInputBatchNotification batch)
+{
+    if (!_running || !IsLocalAuthorityHost || !_session.Accepts(batch.World)) return;
+    if (!_actors.ContainsKey(batch.ActorEntityIdentifier)) return;
+
+    foreach (PlayerInputCommand guestCommand in batch.Commands)
+    {
+        _runner.SubmitInput(
+            batch.ActorEntityIdentifier,
+            ToHostInput(guestCommand));
+    }
+}
+
+// HostAuthorityWorldBridge
+//     OnInputBatch()
+//       └─ HostWorldRunner.SubmitInput()
+//          ↓
+// =====================================================================
+// 4. 호스트 권위 시뮬레이션: 입력 버퍼를 소비하고 결과를 캡처한다.
+// =====================================================================
+
+// Client/.../HostWorldRunner.cs
+public HostInputInsertResult SubmitInput(
+    uint entityIdentifier,
+    in HostInputCommand command)
+{
+    // Runner는 입력을 직접 판정하지 않고 Simulation에 위임한다.
+    return Simulation.SubmitInput(entityIdentifier, command);
+}
+
+// Client/.../HostWorldSimulation.cs : SubmitInput()
+public HostInputInsertResult SubmitInput(
+    uint entityIdentifier,
+    in HostInputCommand command)
+{
+    if (!_actors.TryGetValue(entityIdentifier, out ActorSlot slot))
+        return HostInputInsertResult.RejectedInvalid;
+
+    // tick별 중복·오래된 입력을 검사하고 권위 입력 버퍼에 저장한다.
+    return slot.Inputs.Insert(command);
+}
+
+// HostWorldRunner.FixedUpdate() → HostWorldSimulation.Step()
+Simulation.Step(deltaTime =>
+{
+    Physics.SyncTransforms();
+    Physics.Simulate(deltaTime);
+});
+
+// HostWorldSimulation.Step()
+foreach (ActorSlot slot in _actors.Values)
+{
+    // 해당 tick의 입력을 꺼내거나 held/neutral fallback을 결정한다.
+    HostResolvedInput input = slot.Inputs.ResolveTick(tick);
+    slot.Actor.Simulate(input, FixedDeltaTime);
+}
+
+// 물리 처리 후 모든 actor의 확정 상태를 snapshot으로 만든다.
+LastSnapshot = new HostWorldSnapshotFrame(tick, _snapshotScratch.ToArray());
+TickCompleted?.Invoke(LastSnapshot);
+
+// HostWorldSimulation
+//     입력 버퍼 Insert → ResolveTick → Actor.Simulate → Snapshot
+//       └─ TickCompleted
+//          ↓
+// =====================================================================
+// 5. 호스트 클라이언트: 확정 snapshot을 relay 서버로 보낸다.
+// =====================================================================
+
+// Client/.../HostWorldRunner.cs
+private void OnTickCompleted(HostWorldSnapshotFrame snapshot)
+{
+    LastCompletedTickEndMicroseconds = MonotonicMicroseconds();
+    SnapshotCaptured?.Invoke(snapshot);
+}
+
+// Client/.../HostAuthorityWorldBridge.cs : OnSnapshotCaptured()
+private void OnSnapshotCaptured(HostWorldSnapshotFrame frame)
+{
+    if (!_running || !IsLocalAuthorityHost) return;
+
+    // actor 상태와 동적 body 상태를 wire DTO로 변환한다.
+    HostWorldSnapshotRequest request = new HostWorldSnapshotRequest(
+        _session.World,
+        NextSnapshotIdentifier(),
+        frame.HostTick,
+        ...);
+
+    // H2S 2002: 호스트만 relay 서버에 보낸다.
+    _ = ObserveSnapshotSendAsync(request);
+}
+
+private async Task ObserveSnapshotSendAsync(HostWorldSnapshotRequest request)
+{
+    await _udp.SendAsync(request);
+}
+
+// Host Client
+//     SnapshotCaptured → HostWorldSnapshotRequest (2002, H2S UDP)
+//       ↓
+// =====================================================================
+// 6. C++ relay 서버: 호스트 snapshot을 검증하고 전체에 broadcast한다.
+// =====================================================================
+
+// Server/.../UdpService.cpp : ProcessReceive()
+case PacketIdentifier::C2SHostWorldSnapshotRequest:
+    HandleHostWorldSnapshot(event.Source, bytes, numOfBytes);
+    break;
+
+// UdpService::HandleHostWorldSnapshot()
+void UdpService::HandleHostWorldSnapshot(...)
+{
+    // 실제 구현은 snapshot schema, room 존재 여부, 현재 host의 entity/session,
+    // sequence, character/body record를 차례로 검증한다.
+    if (room == nullptr ||
+        TryGetOrBindSession(source, hostEntityId, binding, roomId) == false)
+        return;
+    if (binding.PlayerIdentifier != hostPlayerId ||
+        TryAcceptSequence(source, binding.TcpSessionIdentifier,
+            prefix.Header.sequence, true) == false)
+        return;
+
+    // Room/HostAuthorityService가 현재 epoch의 snapshot인지 확인한다.
+    room->AcceptHostSnapshot(request);
+
+    // packet id를 2003으로 바꾸고 방의 모든 UDP endpoint로 보낸다.
+    SetUdpHeader(header,
+        PacketIdentifier::S2CWorldSnapshotNotification,
+        notification.size(), sequence);
+    for (const sockaddr_in& endpoint : GetRoomEndpoints(roomId))
+        SendTo(endpoint, notification);
+}
+
+// Relay Server
+//     2002 검증·수락
+//       └─ WorldSnapshotNotification (2003, S2C UDP Broad)
+//          ↓
+// =====================================================================
+// 7. 모든 클라이언트: snapshot을 화면 상태로 반영한다.
+// =====================================================================
+
+// Client/.../WorldSnapshotService.cs : 생성자
+_subscriptions.Add(
+    _udp.Messages.Subscribe<WorldSnapshotNotification>(OnSnapshot));
+
+private void OnSnapshot(WorldSnapshotNotification notification)
+{
+    if (!_session.Accepts(notification.World)) return;
+
+    // 확정 snapshot의 각 record를 local 확정 상태 또는 remote buffer에 넣는다.
+    for (int i = 0; i < notification.Characters.Count; i++)
+        ApplyCharacter(notification.Characters[i], notification.HostTick, _clock());
+
+    for (int i = 0; i < notification.Bodies.Count; i++)
+        ApplyBody(notification.Bodies[i], notification.HostTick);
+}
+
+// Guest/Host Clients
+//     OnSnapshot()
+//       └─ ApplyLocal() / HostSnapshotBuffer.TryPush()
+//          └─ 보간·재조정·화면 렌더링
+```
+
+</div>
+</details>
+
+이 코드에서 **이벤트의 연결점**은 함수 호출 자체다. `OnInputBatch`는 네트워크 DTO를 `_runner.SubmitInput`으로 연결하는 어댑터이고, `OnSnapshotCaptured`는 시뮬레이션 결과를 `HostWorldSnapshotRequest`로 연결하는 반대 방향의 어댑터다. 따라서 입력을 보낸 게스트가 호스트 객체를 직접 호출하는 것이 아니라, `2000 → relay 검증 → 2001 → HostAuthorityWorldBridge` 순서로 권위 경계에 들어온다.
+
 
 
 ## 이벤트 객체와 처리 함수를 연결한다
