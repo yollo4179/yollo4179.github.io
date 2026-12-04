@@ -39,53 +39,108 @@ nav_context: projects
 ## 객체 위치와 기능 구조를 먼저 본다
 
 ```mermaid
-flowchart TB
-    Creator["HostAuthorityHandler::HandleSimulationReady()<br/>ready barrier 통과 후 실행"]
-    Adapter["GameLoopNetworkEvents<br/>IGameLoopEventSink 구현체<br/>+ Publish(GameLoopEvent)<br/>- _room: weak_ptr Room<br/>- _sessions: SessionManager ref"]
-    Port["IGameLoopEventSink<br/>Port interface<br/>+ Publish(GameLoopEvent)"]
-    Room["Room<br/>+ StartGameLoop(events)"]
-    Service["GameLoopService<br/>+ SetEventSink(sink)<br/>+ Publish(event)<br/>- _eventSink"]
-    Event["GameLoopEvent<br/>std::variant<br/>게임 진행 결과 이벤트"]
+classDiagram
+    class HostAuthorityHandler {
+        +HandleSimulationReady()
+    }
 
-    subgraph ROUTING["GameLoopNetworkEvents::Publish()가 연결하는 기능"]
-        Visit["std::visit<br/>실제 이벤트 타입 판별"]
-        GameLoop["GameLoopBroadcaster<br/>BuildGameLoopStart()<br/>BroadcastGameLoopStart()<br/>Round / Phase / Transition"]
-        Evaluation["EvaluationBroadcaster<br/>BuildResult()<br/>BroadcastEvaluationResult()<br/>BuildMatchRanking()"]
-        Lifecycle["HostAuthorityRoomLifecycle<br/>HandleMatchCompleted()<br/>host 세션 생명주기 처리"]
-    end
+    class Room {
+        +StartGameLoop(events)
+        -GameLoopService m_gameLoopService
+    }
 
-    Sessions["SessionManager<br/>FindByPlayerId(playerId)"]
-    Client["ClientSession<br/>PacketUtils::SendBytes()<br/>연결된 클라이언트"]
+    class GameLoopService {
+        +SetEventSink(sink)
+        +Publish(event)
+        -IGameLoopEventSink _eventSink
+    }
 
-    Creator -->|① make_shared 생성| Adapter
-    Creator -->|② StartGameLoop 전달| Room
-    Room -->|③ SetEventSink| Service
-    Service -->|④ sink->Publish(event)| Port
-    Port -. 구현 .-> Adapter
-    Service -->|도메인 이벤트 발행| Event
-    Event -->|⑤ Publish(event)| Adapter
-    Adapter -->|⑥ std::visit| Visit
-    Visit -->|GameLoopStarted / Round / Phase| GameLoop
-    Visit -->|EvaluationRoundFinalized / Ranking| Evaluation
-    Visit -->|MatchCompleted| Lifecycle
-    GameLoop -->|방 플레이어 목록| Sessions
-    Evaluation -->|방 플레이어 목록| Sessions
-    Lifecycle -->|현재 host 조회| Sessions
-    Sessions -->|⑦ 연결 세션으로 송신| Client
+    class IGameLoopEventSink {
+        <<interface>>
+        +Publish(GameLoopEvent event)
+    }
+
+    class GameLoopNetworkEvents {
+        <<adapter>>
+        -weak_ptr Room _room
+        -SessionManager& _sessions
+        +GameLoopNetworkEvents(room, sessions)
+        +Publish(GameLoopEvent event)
+    }
+
+    class GameLoopEvent {
+        <<std variant>>
+        GameLoopStarted
+        GameRoundStarted
+        GamePhaseEnded
+        EvaluationRoundFinalized
+        MatchCompleted
+        MatchRankingPublished
+        ArtworkOwnershipPublished
+    }
+
+    class GameLoopBroadcaster {
+        +BuildGameLoopStart(state)
+        +BroadcastGameLoopStart(...)
+        +BroadcastGamePhaseEnd(...)
+        +BroadcastGamePhaseTransition(...)
+    }
+
+    class EvaluationBroadcaster {
+        +BuildResult(result)
+        +BroadcastEvaluationResult(...)
+        +BuildMatchRanking(result)
+    }
+
+    class HostAuthorityRoomLifecycle {
+        +HandleMatchCompleted(host, room, endedInfo)
+    }
+
+    class HostAuthorityBroadcaster {
+        +BroadcastArtworkOwnership(...)
+    }
+
+    class SessionManager {
+        +FindByPlayerId(playerId)
+    }
+
+    class ClientSession {
+        +IsConnected()
+        +SendBytes(packet)
+    }
+
+    HostAuthorityHandler ..> GameLoopNetworkEvents : creates
+    HostAuthorityHandler ..> Room : passes adapter
+    Room *-- GameLoopService : owns
+    GameLoopService o--> IGameLoopEventSink : stores
+    GameLoopNetworkEvents ..|> IGameLoopEventSink : implements
+    GameLoopService ..> GameLoopEvent : publishes
+    GameLoopNetworkEvents ..> Room : weak reference
+    GameLoopNetworkEvents ..> SessionManager : queries
+    GameLoopNetworkEvents ..> GameLoopEvent : visits
+    GameLoopNetworkEvents ..> GameLoopBroadcaster : routes
+    GameLoopNetworkEvents ..> EvaluationBroadcaster : routes
+    GameLoopNetworkEvents ..> HostAuthorityRoomLifecycle : routes
+    GameLoopNetworkEvents ..> HostAuthorityBroadcaster : routes
+    GameLoopBroadcaster ..> SessionManager : gets targets
+    EvaluationBroadcaster ..> SessionManager : gets targets
+    HostAuthorityRoomLifecycle ..> SessionManager : gets host
+    HostAuthorityBroadcaster ..> SessionManager : gets targets
+    SessionManager ..> ClientSession : FindByPlayerId
 
     classDef creator fill:#e6f4ff,stroke:#175cd3,color:#172033,stroke-width:2px
     classDef port fill:#f0eaff,stroke:#6d4cc1,color:#172033,stroke-width:1.5px
     classDef adapter fill:#ffe5ef,stroke:#c24c78,color:#172033,stroke-width:2px
     classDef domain fill:#fff4cc,stroke:#934f00,color:#172033,stroke-width:1.5px
     classDef transport fill:#e6f4ff,stroke:#175cd3,color:#172033,stroke-width:1.5px
-    class Creator,Room,Service creator
-    class Adapter adapter
-    class Port port
-    class Event,Visit,GameLoop,Evaluation,Lifecycle domain
-    class Sessions,Client transport
+    class HostAuthorityHandler,Room,GameLoopService creator
+    class IGameLoopEventSink port
+    class GameLoopNetworkEvents adapter
+    class GameLoopEvent,GameLoopBroadcaster,EvaluationBroadcaster,HostAuthorityRoomLifecycle,HostAuthorityBroadcaster domain
+    class SessionManager,ClientSession transport
 ```
 
-분홍색 `GameLoopNetworkEvents`가 어댑터 구현체이고, 보라색 `IGameLoopEventSink`가 서비스가 바라보는 Port다. `HostAuthorityHandler::HandleSimulationReady()`가 어댑터를 생성하고 `Room`에 전달하면, `GameLoopService`가 인터페이스 타입으로 보관한다. 그 다음 `GameLoopService`가 만든 이벤트가 어댑터를 거쳐 브로드캐스터와 클라이언트 세션으로 이동한다.
+상단은 실행 순서가 아니라 클래스/인터페이스 관계도다. 분홍색 `GameLoopNetworkEvents`가 어댑터 구현체이고, 보라색 `IGameLoopEventSink`가 서비스가 바라보는 Port다. `HostAuthorityHandler::HandleSimulationReady()`가 어댑터를 생성하고 `Room`에 전달하면, `GameLoopService`가 인터페이스 타입으로 보관한다. 그 다음 `GameLoopService`가 만든 이벤트가 어댑터를 거쳐 브로드캐스터와 클라이언트 세션으로 이동한다.
 
 ## 이벤트 전달 파이프라인
 
